@@ -7,6 +7,9 @@
   brush   planes, side shaders and axial bounds of the given brush numbers
   missing shaders/textures and entity sounds/models the map names that no pk3 given holds
           (--paks: the other pk3s or a folder of them, e.g. baseq3)
+  shader-images  images inside the map's shader stages (map, clampMap, animMap, skyParms) that no pk3 holds
+  targets entities whose target names no targetname
+  check   lump sizes and alignment, lightmap rectangles (128x128 pages), mesh indexes
 
 Usage:
   python q3-bsp-inspect.py ents    MAP.pk3 [--map NAME] [--class info_player_deathmatch]
@@ -154,26 +157,40 @@ def cmd_brush(bsp, args):
             print(f'    normal ({n[0]:.4f} {n[1]:.4f} {n[2]:.4f}) dist {n[3]:.3f}  {side}')
 
 
-def cmd_missing(bsp, args, source):
+def load_paks(source, items):
+    """Files and shader scripts of the map's own pk3 plus the given pk3s/folders.
+    Returns (lowercase file names, {shader name: (script, body)}); the first definition wins."""
     paks = []
-    for item in args.paks:
+    for item in items:
         p = Path(item)
         paks += sorted(p.glob('*.pk3')) if p.is_dir() else [p]
     missing_paths = [str(p) for p in paks if not p.is_file()]
     if missing_paths:
         sys.exit(f'error: no such pk3: {", ".join(missing_paths)}')
-    files, shader_names = set(), set()
+    files, bodies = set(), {}
     for pak in [Path(source)] + paks if Path(source).suffix.lower() != '.bsp' else paks:
-        with zipfile.ZipFile(pak) as z:
+        try:
+            z = zipfile.ZipFile(pak)
+        except zipfile.BadZipFile:
+            sys.exit(f'error: not a readable pk3: {pak}')
+        with z:
             for n in z.namelist():
                 files.add(n.lower())
                 if n.lower().startswith('scripts/') and n.lower().endswith('.shader'):
                     text = re.sub(r'//[^\n]*', '', z.read(n).decode('latin-1'))
-                    depth = 0
-                    for tok in re.findall(r'[{}]|[^\s{}]+', text):
-                        depth += (tok == '{') - (tok == '}')
-                        if depth == 0 and tok not in '{}':
-                            shader_names.add(tok.lower())
+                    for m in re.finditer(r'([^\s{}]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}', text):
+                        bodies.setdefault(m.group(1).lower(), (n, m.group(2)))
+    return files, bodies
+
+
+def has_image(files, name):
+    base = re.sub(r'\.(tga|jpg)$', '', name.lower().replace('\\', '/'))
+    return any(base + e in files for e in ('.tga', '.jpg'))
+
+
+def cmd_missing(bsp, args, source):
+    files, bodies = load_paks(source, args.paks)
+    shader_names = set(bodies)
 
     def found(name):
         base = re.sub(r'\.(tga|jpg)$', '', name.lower())
@@ -199,6 +216,66 @@ def cmd_missing(bsp, args, source):
         print('  file  ', r)
 
 
+def cmd_shader_images(bsp, args, source):
+    """Images named inside the map's shader stages (map, clampMap, animMap, skyParms) that no pk3 holds."""
+    files, bodies = load_paks(source, args.paks)
+    lost = 0
+    for name in sorted({s[0].lower() for s in bsp.shaders}):
+        if name not in bodies:
+            continue
+        script, body = bodies[name]
+        images = re.findall(r'(?im)^\s*(?:map|clampmap)\s+(\S+)', body)
+        for line in re.findall(r'(?im)^\s*animmap\s+\S+\s+(.*)$', body):
+            images += line.split()
+        for sky in re.findall(r'(?im)^\s*skyparms\s+(\S+)', body):
+            if sky != '-':
+                images += [f'{sky}_{side}' for side in ('rt', 'bk', 'lf', 'ft', 'up', 'dn')]
+        bad = [i for i in images if not i.startswith('$') and not has_image(files, i)]
+        if bad:
+            lost += len(bad)
+            print(f'{name} ({script}): {" ".join(bad)}')
+    print(f'{lost} stage image(s) not found')
+
+
+def cmd_targets(bsp, args):
+    """Entities whose target names no entity's targetname."""
+    ents = bsp.entities()
+    names = {e['targetname'] for e in ents if 'targetname' in e}
+    dangling = [(i, e) for i, e in enumerate(ents) if 'target' in e and e['target'] not in names]
+    for i, e in dangling:
+        where = ' '.join(f'{k}={e[k]}' for k in ('origin', 'model') if k in e)
+        print(f'{i} {e.get("classname", "?")} target={e["target"]} {where}'.rstrip())
+    print(f'{len(dangling)} dangling target(s)')
+
+
+SIZES = (('entities', 1), ('shaders', 72), ('planes', 16), ('nodes', 36), ('leafs', 48), ('leafsurfaces', 4),
+         ('leafbrushes', 4), ('models', 40), ('brushes', 12), ('brushsides', 8), ('drawverts', 44), ('drawindexes', 4),
+         ('fogs', 72), ('surfaces', 104), ('lightmaps', 128 * 128 * 3), ('lightgrid', 8), ('visibility', 1))
+
+
+def cmd_check(bsp, args):
+    """Structural checks: lump sizes and alignment, surface lightmap rectangles (128x128 pages), mesh indexes."""
+    problems = 0
+    for i, ((name, size), (offset, length)) in enumerate(zip(SIZES, bsp.lumps)):
+        notes = [n for n, bad in (('length not a multiple of %d' % size, length % size),
+                                  ('offset not 4-byte aligned', length and offset % 4)) if bad]
+        problems += len(notes)
+        print(f'{i:2} {name:12} offset {offset:9} length {length:9} count {length // size:7}' + (' ! ' + '; '.join(notes) if notes else ''))
+    pages = bsp.lumps[14][1] // (128 * 128 * 3)
+    indexes = bsp.records(11, 4)
+    bad_rects, bad_meshes = Counter(), Counter()
+    for s in bsp.records(13, 104):
+        _shader, _fog, kind, _v0, verts, first, count, lm, lx, ly, lw, lh = struct.unpack_from('<12i', s)
+        if lm >= 0 and (lm >= pages or min(lx, ly, lw, lh) < 0 or lx + lw > 128 or ly + lh > 128):
+            bad_rects[kind] += 1
+        if count and any(not 0 <= struct.unpack('<i', r)[0] < verts for r in indexes[first:first + count]):
+            bad_meshes[kind] += 1
+    problems += sum(bad_rects.values()) + sum(bad_meshes.values())
+    print(f'lightmap pages {pages}; surfaces with a bad lightmap rect by type {dict(bad_rects) or "none"}; '
+          f'with mesh indexes outside their vertices by type {dict(bad_meshes) or "none"}')
+    print(f'{problems} problem(s)')
+
+
 def fmt(v):
     return '(' + ' '.join('-' if abs(x) >= 1e9 else f'{x + 0:g}' for x in v) + ')'
 
@@ -208,7 +285,7 @@ def main():
                                      epilog='\n'.join(__doc__.splitlines()[2:]))
     sub = parser.add_subparsers(dest='command', required=True)
     commands = {}
-    for name in ('ents', 'stats', 'at', 'brush', 'missing'):
+    for name in ('ents', 'stats', 'at', 'brush', 'missing', 'shader-images', 'targets', 'check'):
         commands[name] = sub.add_parser(name)
         commands[name].add_argument('source', help='map pk3 or a loose .bsp')
         commands[name].add_argument('--map', help='which BSP in the pk3 (name or maps/name.bsp)')
@@ -217,16 +294,18 @@ def main():
     commands['at'].add_argument('--half', type=float, nargs=2, default=(0.0, 0.0), metavar=('W', 'H'),
                                 help='grow by a box: half width (x/y) and half height (z); a Q3 player is 15 24')
     commands['brush'].add_argument('numbers', type=int, nargs='+')
-    commands['missing'].add_argument('--paks', nargs='+', required=True, help='other pk3s, or folders of pk3s')
+    for name in ('missing', 'shader-images'):
+        commands[name].add_argument('--paks', nargs='+', required=True, help='other pk3s, or folders of pk3s')
     args = parser.parse_args()
     try:
         bsp = open_bsp(args.source, args.map)
     except ValueError as error:
         sys.exit(f'error: {error}')
-    if args.command == 'missing':
-        cmd_missing(bsp, args, args.source)
+    handler = globals()['cmd_' + args.command.replace('-', '_')]
+    if args.command in ('missing', 'shader-images'):
+        handler(bsp, args, args.source)
     else:
-        globals()['cmd_' + args.command](bsp, args)
+        handler(bsp, args)
 
 
 if __name__ == '__main__':
