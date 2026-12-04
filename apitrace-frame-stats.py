@@ -76,7 +76,10 @@ def load(path, apitrace, skip):
             sys.exit(f'cannot run {apitrace}: {e}. Give --apitrace, or pass a saved dump text file.')
         result = list(frames(proc.stdout))
         if proc.wait():
-            sys.exit(f'apitrace dump failed on {path} (exit {proc.returncode})')
+            if not result:
+                sys.exit(f'apitrace dump failed on {path} (exit {proc.returncode})')
+            print(f'warning: apitrace dump exited {proc.returncode} on {path} (a cut-off trace?); '
+                  f'using the {len(result)} frames read', file=sys.stderr)
     else:
         try:
             with open(path, encoding='utf-8', errors='replace') as f:
@@ -97,7 +100,11 @@ def stats(rows, key, skip):
     values = sorted(r[key] for r in rows)
     worst = skip + max(range(len(rows)), key=lambda i: rows[i][key])  # frame number in the whole capture
     p99 = values[min(len(values) - 1, int(len(values) * 0.99))]
-    return f'{statistics.median(values):>10g} {p99:>10g} {values[-1]:>10g} @{worst:<5}'
+    return f'{num(statistics.median(values)):>10} {p99:>10} {values[-1]:>10} @{worst:<5}'
+
+
+def num(v):
+    return f'{v:.0f}' if v == int(v) else f'{v:.1f}'
 
 
 def main():
@@ -121,7 +128,7 @@ def main():
         for key in METRICS:
             a, b = (statistics.median(r[key] for r in c) for c in captures)
             if a != b:
-                print(f'{key}: median {a:g} -> {b:g}' + (f' ({b / a:.2f}x)' if a else ''))
+                print(f'{key}: median {num(a)} -> {num(b)}' + (f' ({b / a:.2f}x)' if a else ''))
 
 
 if __name__ == '__main__':
