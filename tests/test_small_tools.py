@@ -1,4 +1,4 @@
-"""presentmon-summary, profile-marker-diff, alloc-stack-summary, nunit-failures and frame-diff on synthetic input.
+"""presentmon-summary, apitrace-frame-stats, profile-marker-diff, alloc-stack-summary, nunit-failures and frame-diff on synthetic input.
 usage: python tests/test_small_tools.py   (frame-diff is skipped without Pillow)"""
 import subprocess
 import sys
@@ -30,6 +30,28 @@ class SmallTools(unittest.TestCase):
         out = run('presentmon-summary.py', frames, 20)
         self.assertIn('frames=100', out)
         self.assertIn('>= 20.0 ms: 1', out)
+
+    def test_apitrace_frame_stats(self):
+        def frame(uploads):
+            return ('10 glBindTexture(target = GL_TEXTURE_2D, texture = 3)\n'
+                    '11 glBegin(mode = GL_TRIANGLE_FAN)\n12 glVertex3f(x = 0, y = 0, z = 0)\n'
+                    '13 glVertex3f(x = 1, y = 0, z = 0)\n14 glEnd()\n'
+                    '15 glDrawArrays(mode = GL_TRIANGLES, first = 0, count = 6)\n'
+                    + '16 glTexImage2D(target = GL_TEXTURE_2D, level = 0, internalformat = GL_RGBA, width = 128, '
+                      'height = 64, border = 0, format = GL_RGBA, type = GL_UNSIGNED_BYTE, pixels = blob(32768))\n' * uploads
+                    + '17 wglSwapBuffers(hdc = 0x1) = TRUE\n\n')
+        (self.dir / 'a.txt').write_text(frame(9) + frame(0) * 3 + '18 glBegin(mode = GL_QUADS)\n')
+        (self.dir / 'b.txt').write_text(frame(9) + frame(2) * 3)
+        out = run('apitrace-frame-stats.py', self.dir / 'a.txt', self.dir / 'b.txt', '--skip', 1)
+        self.assertIn('3 frames', out)  # the trailing call after the last swap is not a frame
+        self.assertIn('uploads: median 0 -> 2', out)
+        self.assertIn('bytes: median 0 -> 65536', out)
+        self.assertRegex(out, r'vertices +8 ')  # 2 glVertex calls + glDrawArrays count 6
+        (self.dir / 'empty.txt').write_text('1 glClear(mask = GL_COLOR_BUFFER_BIT)\n')
+        bad = subprocess.run([sys.executable, str(ROOT / 'apitrace-frame-stats.py'), self.dir / 'empty.txt'],
+                             capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('no swap calls', bad.stderr)
 
     def test_profile_marker_diff(self):
         header = 'marker,inclusiveMsPerFrame,maxCallMs,calls\n'

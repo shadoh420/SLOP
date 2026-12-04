@@ -27,6 +27,7 @@ Shadoh's library of programs. Small command-line tools. Each tool is one Python 
 | Tool | Function |
 |---|---|
 | `presentmon-summary.py` | Shows frame-time data from a PresentMon CSV file. |
+| `apitrace-frame-stats.py` | Shows the OpenGL draws and texture uploads in each frame of one or two apitrace captures. |
 | `profile-marker-diff.py` | Compares the profiler markers of two captures. |
 | `alloc-stack-summary.py` | Shows the methods that allocate the most memory. |
 | `nunit-failures.py` | Shows the failed tests in an NUnit 3 XML file. |
